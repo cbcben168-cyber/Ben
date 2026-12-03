@@ -212,7 +212,7 @@ def task_status(versions):
         return False, status
 
 
-def start_update(versions, script, python=sys.executable):
+def start_update(versions, script, python=sys.executable, *, skip_current=False):
     from .futu_task import task_guard
     with task_guard(versions.root) as owned:
         if not owned:
@@ -225,8 +225,11 @@ def start_update(versions, script, python=sys.executable):
         try:
             _atomic_json(versions.status, dict(status='RUNNING', phase='正在连接本地Futu OpenD',
                                                completed=0, token=token))
-            subprocess.Popen([str(python), str(script), '--baseline', str(versions.baseline),
-                              '--root', str(versions.root), '--token', token],
+            command = [str(python), str(script), '--baseline', str(versions.baseline),
+                       '--root', str(versions.root), '--token', token]
+            if skip_current:
+                command.append('--skip-current')
+            subprocess.Popen(command,
                              cwd=Path(script).resolve().parents[1],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
@@ -238,11 +241,14 @@ def start_update(versions, script, python=sys.executable):
             raise
 
 
-def run_update(versions, capture_script, now=None, capture_dir=None, token=None):
+def run_update(versions, capture_script, now=None, capture_dir=None, token=None, *, skip_current=False):
     """Controller runs in a separate process; only capture_script imports Futu SDK."""
     token = token or uuid.uuid4().hex
     current = versions.summary()
     target = latest_completed(now or datetime.now(timezone.utc))
+    if skip_current and capture_dir is None and current['last'] >= target:
+        return finish_status(versions, dict(status='NO_NEW_SESSION', completed=0, added_days=0,
+                                            target=target, token=token), token)
     stage = versions.root / ('capture_' + token)
     progress_file = versions.root / 'capture_progress.json'
     _atomic_json(versions.status, dict(status='RUNNING', phase='正在重新获取23只证券的完整日K',
@@ -265,7 +271,8 @@ def run_update(versions, capture_script, now=None, capture_dir=None, token=None)
     except subprocess.TimeoutExpired:
         reason = 'Futu OpenD响应超时，请检查连接后重试。'
     except subprocess.CalledProcessError as exc:
-        reason = f'Futu OpenD抓取进程异常退出（退出码{exc.returncode}）；请查看任务日志核对连接、权限或数据错误。'
+        reason = read_json(stage / 'failure.json').get('reason') or (
+            f'Futu OpenD抓取进程异常退出（退出码{exc.returncode}）；请查看任务日志核对连接、权限或数据错误。')
     except (ValueError, KeyError, OSError, sqlite3.Error) as exc:
         reason = '历史行情校验或发布失败：' + str(exc)
     finally:

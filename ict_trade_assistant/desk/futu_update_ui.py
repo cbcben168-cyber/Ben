@@ -52,13 +52,18 @@ def render_futu_update(baseline, clear, root=None):
         st.error('更新失败：' + status.get('reason', '请稍后重试。'))
     elif status.get('status') == 'SUCCESS':
         st.success(f"更新成功 · 新增交易日 {status['added_days']} · 验证通过 23/23")
+    elif status.get('status') == 'NO_NEW_SESSION' and current['last'] >= target:
+        st.info('已到最新完整交易日，本次未下载。')
     elif current['last'] >= target:
         st.info('历史行情已经是最新，无需更新。')
     else:
         st.info('可以更新')
+    force = st.checkbox('强制核查完整历史和复权事件', disabled=running,
+                        help='仅在需要核对富途数据修订时使用。常规更新会跳过已归档交易日。')
     if st.button('检查并更新历史行情', disabled=running, key='futu_daily_update'):
         try:
-            if start_update(versions, Path(__file__).resolve().parents[1] / 'scripts/update_futu_daily.py'):
+            if start_update(versions, Path(__file__).resolve().parents[1] / 'scripts/update_futu_daily.py',
+                            skip_current=not force):
                 st.rerun()
             else:
                 st.info('已有更新任务正在运行。')

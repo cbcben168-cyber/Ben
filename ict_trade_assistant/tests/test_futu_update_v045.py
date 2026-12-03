@@ -3,6 +3,9 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import sqlite3
+import subprocess
+import sys
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -15,6 +18,7 @@ from desk.futu_update import (FutuVersions, TICKERS, archive_identity, payload_i
 from desk.experiment import completed_snapshot, replay_cutoff
 from desk.market_state import market_state
 from desk.ema_layers import ema_points
+from scripts.capture_futu_daily import capture as capture_futu, CaptureUnavailable, check_quota
 
 
 def make_payload(ticker, end='2026-02-05', dividend=False):
@@ -200,3 +204,50 @@ def test_same_prices_actions_and_sdk_on_later_check_do_not_publish(setup, tmp_pa
     result = publish_capture(versions, capture(tmp_path/'rechecked', packets), '2026-02-05')
     assert result['status'] == 'UP_TO_DATE'
     assert not versions.pointer.exists()
+
+
+def test_zero_remaining_still_allows_symbols_already_counted():
+    quote = SimpleNamespace(get_global_state=lambda: (0, {'qot_logined': True}),
+                            get_history_kl_quota=lambda **_: (0, (1, 0, [{'code': 'US.SPY'}])))
+    check_quota(quote, ('SPY', 'SPY'), 0)
+    with pytest.raises(CaptureUnavailable, match='剩余 0，本次需要新增 1'):
+        check_quota(quote, ('SPY', 'QQQ', 'QQQ'), 0)
+
+
+def test_capture_stops_before_any_kline_request_on_insufficient_quota(tmp_path, monkeypatch):
+    closed = []
+    quote = SimpleNamespace(get_global_state=lambda: (0, {'qot_logined': True}),
+                            get_history_kl_quota=lambda **_: (0, (1, 0, [{'code': 'US.SPY'}])),
+                            close=lambda: closed.append(True))
+    sdk = SimpleNamespace(OpenQuoteContext=lambda **_: quote,
+                          SysConfig=SimpleNamespace(set_all_thread_daemon=lambda _: None,
+                                                    enable_console_log=lambda _: None),
+                          KLType=None, Session=None, AuType=None, RET_OK=0)
+    monkeypatch.setitem(sys.modules, 'futu', sdk)
+    output = tmp_path/'capture'
+    with pytest.raises(CaptureUnavailable, match='未开始下载'):
+        capture_futu(output, symbols=('SPY', 'QQQ'))
+    assert closed == [True] and not list(output.iterdir())
+
+
+def test_regular_refresh_with_current_archive_does_not_start_capture(setup, monkeypatch):
+    versions, _ = setup
+    monkeypatch.setattr('desk.futu_update.subprocess.run', lambda *a, **k: pytest.fail('unexpected download'))
+    result = run_update(versions, 'unused', now='2026-02-05T22:00:00Z', skip_current=True)
+    assert result['status'] == 'NO_NEW_SESSION'
+    assert result['completed'] == 0 and not versions.pointer.exists()
+
+
+def test_capture_failure_receipt_preserves_archive_and_reports_specific_reason(setup, monkeypatch):
+    versions, _ = setup
+    reason = '富途历史 K 线额度不足：剩余 0，本次需要新增 18。未开始下载。'
+    before = versions.baseline.read_bytes()
+    def fail(command, **kwargs):
+        stage = versions.root/'capture_workbench'
+        stage.mkdir()
+        (stage/'failure.json').write_text(json.dumps({'reason': reason}), encoding='utf-8')
+        raise subprocess.CalledProcessError(1, command)
+    monkeypatch.setattr('desk.futu_update.subprocess.run', fail)
+    result = run_update(versions, 'unused', now='2026-02-06T22:00:00Z', token='workbench', skip_current=True)
+    assert result['status'] == 'FAILED' and result['reason'] == reason
+    assert not versions.pointer.exists() and versions.baseline.read_bytes() == before

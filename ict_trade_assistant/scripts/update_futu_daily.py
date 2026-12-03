@@ -16,13 +16,15 @@ def main():
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--token', required=True)
     parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--skip-current', action='store_true')
     parser.add_argument('--timeout', type=float, default=600, help=argparse.SUPPRESS)
     args = parser.parse_args()
     versions = FutuVersions(args.baseline, args.root)
     if args.worker:
         if sys.stdin.readline().strip() != 'GO':
             return 2
-        result = run_update(versions, ROOT / 'scripts/capture_futu_daily.py', token=args.token)
+        result = run_update(versions, ROOT / 'scripts/capture_futu_daily.py', token=args.token,
+                            skip_current=args.skip_current)
         return 0 if result['status'] != 'FAILED' else 1
     with task_guard(versions.root, wait=15) as owned:
         if not owned or read_json(versions.lock).get('token') != args.token:
@@ -30,6 +32,8 @@ def main():
         try:
             command = [sys.executable, str(Path(__file__).resolve()), '--baseline', str(args.baseline),
                        '--root', str(args.root), '--token', args.token, '--worker']
+            if args.skip_current:
+                command.append('--skip-current')
             with (versions.root / ('task_' + args.token + '.log')).open('wb') as log:
                 code = bounded_worker(command, min(600, max(.1, args.timeout)), log)
             receipt = read_json(versions.root / ('result_' + args.token + '.json'))

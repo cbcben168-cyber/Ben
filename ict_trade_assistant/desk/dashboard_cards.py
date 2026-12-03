@@ -40,8 +40,10 @@ CSS = """<style>
 .dash-period[data-status="STALE"],.dash-period[data-status="REJECTED"]{color:#ffabb2}
 .dash-scale{font-size:12px;color:#ffd18a;line-height:1.4;margin-top:6px}
 .dash-summary{padding:10px 16px}
-.dash-facts{grid-template-columns:repeat(6,minmax(0,1fr));margin-top:8px;gap:8px}
-.dash-summary .dash-value{font-size:14px}.dash-summary .dash-label{font-size:12px}
+.dash-facts{margin-top:8px;gap:8px}
+.dash-brief{font-size:17px;font-weight:650;margin:8px 0 0;line-height:1.45}
+.dash-scenario{background:#1d2b42;border-radius:8px;padding:8px 10px;overflow-wrap:anywhere}
+.dash-scenario p{margin:4px 0 0;font-size:13px;line-height:1.4}
 .dash-summary .dash-foot{margin-top:6px;font-size:12px}
 .dash-action{padding:12px 16px}.dash-action h3{font-size:20px}
 .dash-action h4{font-size:17px;margin:10px 0 4px}
@@ -79,26 +81,19 @@ def period_details(periods):
             (f'<div class="dash-scale">{escape(periods["scale_notice"])}</div>' if periods['scale_notice'] else ''))
 
 
-def summary(symbol, state, stale, missing, at, historical, periods=None):
-    trend = {'上涨': '↑ 偏多', '下跌': '↓ 偏空', '横盘': '↔ 横盘', '过渡': '↔ 过渡'}.get(state['trend'], '? 无法判断')
-    current = '暂无已验收历史资料' if missing else trend
-    conclusion = ('暂无已验收历史资料' if missing else '历史资料已过期' if stale else
-                  '历史样本不足' if state['trend'] == 'UNKNOWN' else '历史趋势可分析')
-    reason = ('请核对独立档案与数据诊断' if missing else '数据太旧不能判断当前行情；历史趋势仅截至所示日期，需更新资料' if stale else
-              state.get('reason', '尚未满足指标预热条件') if state['trend'] == 'UNKNOWN' else
-              '已完成历史K线可用于趋势、波动及历史参考价格')
-    fields = [('1 · 历史趋势', current), ('2 · 历史资料状态', conclusion), ('3 · 分析依据', reason),
-              ('4 · 所选周期最后完成', at), ('5 · 实时可执行资格', '实时交易资格关闭'),
-              ('6 · 下一步动作', '核对并更新所选周期历史档案' if stale or missing else '查看历史参考价；人工计划独立复核')]
-    facts = ''.join(f'<div><div class="dash-label">{escape(k)}</div><div class="dash-value">{escape(v)}</div></div>' for k,v in fields)
+def summary(symbol, brief, historical, periods=None, selected_notice=''):
+    label = '历史回放 · 日K' if historical else '日K收盘复盘'
+    facts = ''.join(f'<div class="dash-scenario"><b>{escape(condition)}</b><p>{escape(action)}</p></div>'
+                    for condition, action in brief['scenarios'])
+    scenarios = (f'<div class="dash-foot">交易复核条件 · {escape(brief["reference"])}</div>'
+                 f'<div class="dash-facts">{facts}</div>') if facts else ''
+    notice = f'<div class="dash-foot">{escape(selected_notice)}</div>' if selected_notice else ''
+    evidence = f'<div class="dash-foot">{escape(brief["evidence"])}</div>' if brief['evidence'] else ''
     st.markdown(f'<section class="dash-summary" aria-label="{escape(symbol)} 现在怎么看">'
-                f'<div class="dash-heading"><h2>{escape(symbol)}｜现在怎么看</h2>'
-                '<span class="dash-badge dash-gray">历史分析 · 实时交易资格关闭</span></div>'
-                f'<div class="dash-facts">{facts}</div>'
-                f'<div class="dash-foot">截至所示时点的历史趋势 {escape(trend)} · '
-                f'{"历史时点回顾" if historical else "最新可用历史收盘"} · 波动 {escape(str(state["volatility"]).replace("UNKNOWN","目前无法确定"))}</div>'
-                f'{period_details(periods)}</section>',
-                unsafe_allow_html=True)
+                f'<div class="dash-heading"><h2>{escape(symbol)}｜{label}</h2>'
+                '<span class="dash-badge dash-gray">实时交易资格关闭</span></div>'
+                f'<p class="dash-brief">{escape(brief["headline"])}</p>'
+                f'{evidence}{scenarios}{notice}{period_details(periods)}</section>', unsafe_allow_html=True)
 
 
 def action(symbol, manual, plan, setup, stale, basis_blocked=False, price_refs=None, readiness=None):

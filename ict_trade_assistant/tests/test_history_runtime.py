@@ -115,21 +115,18 @@ def test_config_rejects_unknown_settings_without_exposing_values(configured):
     assert 'sensitive-test-placeholder' not in result.stdout + result.stderr
 
 
-@pytest.mark.parametrize('stale,missing,trend,want', [
-    (False, False, '下跌', '历史趋势可分析'),
-    (True, False, '上涨', '历史资料已过期'),
-    (False, False, 'UNKNOWN', '历史样本不足'),
-    (False, True, 'UNKNOWN', '暂无已验收历史资料'),
+@pytest.mark.parametrize('stale,want', [
+    (True, '日K数据太旧，先更新再复核交易条件'),
+    (False, '日K资料不足，暂无法给出交易复核区间'),
 ])
-def test_summary_distinguishes_historical_analysis_from_execution(monkeypatch, stale, missing, trend, want):
+def test_summary_distinguishes_historical_analysis_from_execution(monkeypatch, stale, want):
     from desk import dashboard_cards
+    from desk.market_brief import daily_brief
     rendered = []
     monkeypatch.setattr(dashboard_cards.st, 'markdown', lambda text, **kw: rendered.append(text))
-    dashboard_cards.summary('SPY', dict(trend=trend, volatility='正常'), stale, missing,
-                            '2026-11-06 16:00 纽约', False)
+    brief = daily_brief(None, dict(qualified_history=False, stale=stale), None)
+    dashboard_cards.summary('SPY', brief, False)
     html = ''.join(rendered)
     assert want in html
     assert '实时交易资格关闭' in html
-    if trend != 'UNKNOWN' and not missing:
-        assert ('↓ 偏空' if trend == '下跌' else '↑ 偏多') in html
-    assert '继续等待' not in html
+    assert '收盘站上' not in html and '收盘跌破' not in html and '继续等待' not in html

@@ -15,6 +15,7 @@ from .futu_daily import FUTU, CONTRACT, PRICE_NOTE, PLAN_NOTE, select_history
 from .futu_hourly import CONTRACT as HOURLY, MISSING, hourly_prefix
 from .historical_prices import references, target_readiness, focus_symbols, nearest_reference
 from .history_status import period_pair
+from .market_brief import daily_brief
 
 
 def historical_plan(decision):
@@ -145,7 +146,7 @@ def render_home(selected, data, plan, decision, rows, decisions, replay_asof, wa
     before = _distance(candidate_data, baseline, BASELINE, period)
     after = _distance(candidate_data, state, config, period)
     comparison_view(comparison, baseline, state, before, after, config)
-    latest_state, _ = _analysis(d['daily'] if not invalid_date else d['daily'].iloc[:0], '1D', asof, _daily_source(d))
+    latest_state, daily_chart = _analysis(d['daily'] if not invalid_date else d['daily'].iloc[:0], '1D', asof, _daily_source(d))
     latest_date = latest_state['at'].date().isoformat() if latest_state['at'] is not None else None
     hourly_frame, hourly_source = _hourly_series(d)
     hourly_state, _ = _analysis(hourly_frame.iloc[:0] if invalid_date else hourly_frame, '1H', asof, hourly_source)
@@ -164,7 +165,6 @@ def render_home(selected, data, plan, decision, rows, decisions, replay_asof, wa
     manual = None if basis_blocked else manual_prices(plan)
     if historical and plan and pd.Timestamp(plan['updated_at']) > asof:
         manual = None
-    missing = state['at'] is None
     selected_status = periods['hourly' if period == '1H' else 'daily']
     stale = selected_status['stale']
     at_text = state['at'].strftime('%Y-%m-%d %H:%M 纽约') if state['at'] is not None else '暂无有效行情'
@@ -174,6 +174,10 @@ def render_home(selected, data, plan, decision, rows, decisions, replay_asof, wa
     price_refs = references(d['daily'] if not invalid_date else d['daily'].iloc[:0], reference_asof, _daily_source(d),
                             d.get('futu_coverage') if source_choice == FUTU else d.get('coverage'),
                             d.get('futu_hourly'), d.get('hourly_coverage'))
+    spy = data.get('US.SPY', {}) if selected != 'US.SPY' and source_choice == FUTU else {}
+    brief = daily_brief(daily_chart, periods['daily'], asof, daily_meta,
+                        spy.get('daily'), spy.get('futu_coverage'))
+    selected_notice = '1H数据太旧不能判断分时走势。' if period == '1H' and stale else ''
     readiness = target_readiness(plan, asof, basis_verified=not basis_blocked)
     if periods['cross_scale_blocked']:
         readiness['missing'].append('跨周期价格尺度未获统一认证')
@@ -191,7 +195,7 @@ def render_home(selected, data, plan, decision, rows, decisions, replay_asof, wa
             def switch_daily():
                 st.session_state['experiment_period'] = '日K'
             st.button('切换至日K', key='hourly_fallback_daily', on_click=switch_daily)
-        summary(selected[3:], state, stale, missing, at_text, historical, periods=periods)
+        summary(selected[3:], brief, historical, periods, selected_notice)
         from .v23c_ui import compact as v23c_card
         v23c_card()
         left, right = st.columns([1.7, 1], gap='medium')

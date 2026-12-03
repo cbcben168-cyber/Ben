@@ -11,13 +11,13 @@ from scripts.capture_futu_daily import SYMBOLS
 from desk.futu_daily import FutuDailyArchive, verify_payload
 
 
-def load_capture(directory, start='2026-07-02', end='2026-11-06'):
+def load_capture(directory, start='2026-07-02', end='2026-11-06', *, symbols=SYMBOLS, dia_start=None):
     directory = Path(directory)
     manifest = json.loads((directory/'manifest.json').read_text(encoding='utf-8'))
-    if manifest['format'] != 'FUTU_DAILY_CAPTURE_V1' or set(manifest['files']) != {s+'.json' for s in SYMBOLS}:
-        raise ValueError('必须是完整23只证券的独立Futu数据包')
+    if manifest['format'] != 'FUTU_DAILY_CAPTURE_V1' or set(manifest['files']) != {s+'.json' for s in symbols}:
+        raise ValueError(f'独立Futu数据包证券集合必须完整匹配 {len(symbols)} 只证券')
     payloads, valuation, sdk = [], None, None
-    for ticker in SYMBOLS:
+    for ticker in symbols:
         encoded = (directory/(ticker+'.json')).read_bytes()
         if hashlib.sha256(encoded).hexdigest() != manifest['files'][ticker+'.json']:
             raise ValueError('供应商原始文件SHA256不匹配')
@@ -25,12 +25,13 @@ def load_capture(directory, start='2026-07-02', end='2026-11-06'):
         if payload.get('symbol') != 'US.'+ticker:
             raise ValueError('文件名与证券不一致')
         checked = verify_payload(payload)
-        if (checked['first'], checked['last']) != (start, end):
+        first = dia_start if ticker == 'DIA' and dia_start else start
+        if (checked['first'], checked['last']) != (first, end):
             raise ValueError('完整请求区间与已完成交易日不一致')
         if valuation is None:
             valuation, sdk = payload['valuation_date'], payload['sdk_version']
         if (payload['valuation_date'], payload['sdk_version']) != (valuation, sdk):
-            raise ValueError('23只证券的复权估值日期或供应商SDK版本不一致')
+            raise ValueError('同批证券的复权估值日期或供应商SDK版本不一致')
         payloads.append(payload)
     return payloads
 

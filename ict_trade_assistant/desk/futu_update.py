@@ -1,6 +1,7 @@
 """Isolated Futu capture publication. The dashboard only reads these files."""
 from contextlib import closing
 from datetime import datetime, timezone
+from functools import cached_property
 import hashlib
 import json
 import os
@@ -21,6 +22,7 @@ from .clock import CAL
 TICKERS = ('SPY', 'QQQ', 'IWM', 'SOXX', 'SMH', 'VOO', 'IVV', 'VTI', 'VEA', 'VUG',
            'IEFA', 'VTV', 'SPYM', 'BND', 'VXUS', 'IEMG', 'VGT', 'GLD', 'AGG', 'IWF',
            'IJH', 'VWO', 'XLK')
+TICKERS_WITH_DIA = TICKERS + ('DIA',)
 TIMEOUT_SECONDS = 600
 
 
@@ -63,26 +65,34 @@ class FutuVersions:
         value = self.pointer_data()
         return self._path(value['current']), value['current']
 
+    @cached_property
+    def tickers(self):
+        with closing(FutuDailyArchive(self.baseline).connect()) as db:
+            found = {symbol for symbol, in db.execute('SELECT symbol FROM series')}
+        for tickers in (TICKERS, TICKERS_WITH_DIA):
+            if found == {'US.' + ticker for ticker in tickers}:
+                return tickers
+        raise ValueError('Futu基准档案证券集合不完整或未获支持')
+
     def summary(self, validate=False):
         path, version = self.current()
         archive = FutuDailyArchive(path)
-        if validate:
-            rows = [archive.read('US.' + ticker) for ticker in TICKERS]
-            metas = [row[0] for row in rows if row]
-        else:
-            with closing(archive.connect()) as db:
-                rows = db.execute('SELECT s.symbol,c.verification FROM series s '
-                                  'JOIN captures c ON c.sha256=s.capture_sha').fetchall()
-            metas = [json.loads(row[1]) for row in rows]
-        if len(rows) != len(TICKERS) or len(metas) != len(TICKERS):
-            raise ValueError('当前历史档案未覆盖23只证券')
-        if not validate and {symbol for symbol, _ in rows} != {'US.' + t for t in TICKERS}:
-            raise ValueError('当前历史档案证券不完整')
-        if len({(m['first'], m['last'], m['valuation_date']) for m in metas}) != 1:
+        with closing(archive.connect()) as db:
+            rows = db.execute('SELECT s.symbol,c.verification FROM series s '
+                              'JOIN captures c ON c.sha256=s.capture_sha').fetchall()
+        if {symbol for symbol, _ in rows} != {'US.' + ticker for ticker in self.tickers}:
+            raise ValueError(f'当前历史档案未覆盖基准名单的 {len(self.tickers)} 只证券')
+        metas = {symbol: archive.read(symbol)[0] if validate else json.loads(raw) for symbol, raw in rows}
+        spy = metas['US.SPY']
+        if (any((m['last'], m['valuation_date']) != (spy['last'], spy['valuation_date']) for m in metas.values())
+                or any(metas['US.' + ticker]['first'] != spy['first'] for ticker in TICKERS)):
             raise ValueError('当前历史档案的日期或复权估值日期不一致')
+        dia = metas.get('US.DIA')
+        if dia and (dia['first'] < spy['first'] or dia['bars'] < 50):
+            raise ValueError('DIA起始日期不符或已验收日K不足50根')
         return dict(path=str(path), version=version, symbols=len(rows),
-                    first=metas[0]['first'], last=metas[0]['last'],
-                    valuation_date=metas[0]['valuation_date'])
+                    first=spy['first'], last=spy['last'], valuation_date=spy['valuation_date'],
+                    **({'dia_first': dia['first']} if dia else {}))
 
     def rollback(self):
         pointer = self.pointer_data()
@@ -102,12 +112,12 @@ def payload_identity(payloads):
                         actions=p['rehab']['records']) for p in payloads])
 
 
-def archive_identity(path):
+def archive_identity(path, symbols=TICKERS):
     with closing(sqlite3.connect(Path(path).as_uri() + '?mode=ro', uri=True)) as db:
         captures = {symbol: json.loads(raw) for symbol, raw in db.execute('SELECT symbol,payload FROM captures')}
-    if set(captures) != {'US.' + ticker for ticker in TICKERS}:
-        raise ValueError('旧版Futu档案未覆盖23只证券')
-    return payload_identity([captures['US.' + ticker] for ticker in TICKERS])
+    if set(captures) != {'US.' + ticker for ticker in symbols}:
+        raise ValueError('Futu档案证券集合与本次更新名单不一致')
+    return payload_identity([captures['US.' + ticker] for ticker in symbols])
 
 
 def publish_capture(versions, capture_dir, target, progress=None, token=None):
@@ -115,10 +125,13 @@ def publish_capture(versions, capture_dir, target, progress=None, token=None):
     from scripts.import_futu_daily import load_capture
 
     old = versions.summary(validate=True)
-    payloads = load_capture(capture_dir, old['first'], target)
+    symbols = versions.tickers
+    count = len(symbols)
+    dia_first = old.get('dia_first')
+    payloads = load_capture(capture_dir, old['first'], target, symbols=symbols, dia_start=dia_first)
     identity = payload_identity(payloads)
-    if identity == archive_identity(old['path']):
-        return dict(status='UP_TO_DATE', completed=23, added_days=0,
+    if identity == archive_identity(old['path'], symbols):
+        return dict(status='UP_TO_DATE', completed=count, added_days=0,
                     current=old, message='历史行情已经是最新，无需更新。')
     if target < old['last']:
         raise ValueError('新数据比现有历史档案更旧')
@@ -131,26 +144,29 @@ def publish_capture(versions, capture_dir, target, progress=None, token=None):
             archive.import_payload(payload)
             if progress:
                 progress(index, '校验完整QFQ及复权事件')
-        for ticker in TICKERS:
-            archive.read('US.' + ticker)
-        if archive_identity(candidate) != identity:
+        for ticker in symbols:
+            meta, _ = archive.read('US.' + ticker)
+            if ticker == 'DIA' and meta['bars'] < 50:
+                raise ValueError('DIA已验收日K不足50根')
+        if archive_identity(candidate, symbols) != identity:
             raise ValueError('候选历史版本复核失败')
         name = 'futu_' + target.replace('-', '') + '_' + identity[:16] + '.sqlite3'
         destination = versions.root / name
         if destination.exists():
-            if archive_identity(destination) != identity:
+            if archive_identity(destination, symbols) != identity:
                 raise ValueError('已有版本文件内容冲突')
         else:
             os.replace(candidate, destination)
         if progress:
-            progress(23, '正在原子发布完整历史版本')
+            progress(count, '正在原子发布完整历史版本')
         previous = versions.pointer_data()['current']
-        result = dict(status='SUCCESS', completed=23,
+        result = dict(status='SUCCESS', completed=count,
                     added_days=len(CAL.sessions_in_range(
                         str(CAL.next_session(pd.Timestamp(old['last'])).date()), target))
                     if target > old['last'] else 0,
-                    current=dict(path=str(destination), version=name, symbols=23,
-                                 first=old['first'], last=target, valuation_date=payloads[0]['valuation_date']),
+                    current=dict(path=str(destination), version=name, symbols=count,
+                                 first=old['first'], last=target, valuation_date=payloads[0]['valuation_date'],
+                                 **({'dia_first': dia_first} if dia_first else {})),
                     previous=previous, token=token, message='历史行情更新成功。')
         _atomic_json(versions.pointer, dict(current=name, previous=previous, result=result))
         return result
@@ -251,14 +267,16 @@ def run_update(versions, capture_script, now=None, capture_dir=None, token=None,
                                             target=target, token=token), token)
     stage = versions.root / ('capture_' + token)
     progress_file = versions.root / 'capture_progress.json'
-    _atomic_json(versions.status, dict(status='RUNNING', phase='正在重新获取23只证券的完整日K',
+    count = current.get('symbols', len(TICKERS))
+    _atomic_json(versions.status, dict(status='RUNNING', phase=f'正在获取 {count} 只证券的完整日K',
                                       completed=0, target=target, token=token))
     try:
         if capture_dir is None:
-            subprocess.run([sys.executable, str(capture_script), '--output', str(stage),
-                            '--start', current['first'], '--end', target,
-                            '--progress', str(progress_file)], check=True,
-                           timeout=TIMEOUT_SECONDS)
+            command = [sys.executable, str(capture_script), '--output', str(stage),
+                       '--start', current['first'], '--end', target, '--progress', str(progress_file)]
+            if current.get('dia_first'):
+                command.extend(['--dia-start', current['dia_first']])
+            subprocess.run(command, check=True, timeout=TIMEOUT_SECONDS)
             capture_dir = stage
         def progress(count, phase):
             _atomic_json(versions.status, dict(status='RUNNING', phase=phase,

@@ -45,7 +45,7 @@ def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def capture(output, start='2026-07-02', end='2026-11-06', symbols=SYMBOLS, progress=None):
+def capture(output, start='2026-07-02', end='2026-11-06', symbols=SYMBOLS, progress=None, *, dia_start=None):
     symbols = tuple(dict.fromkeys(symbols))
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -63,10 +63,11 @@ def capture(output, start='2026-07-02', end='2026-11-06', symbols=SYMBOLS, progr
             check_quota(quote, symbols, RET_OK)
             for index, ticker in enumerate(symbols, 1):
                 symbol = 'US.' + ticker
+                first = dia_start if ticker == 'DIA' and dia_start else start
                 payload = dict(format='FUTU_DAILY_V1', provider='FUTU_OPEND', symbol=symbol,
                                sdk_version=futu.__version__, responses={})
                 for adjustment in ('QFQ', 'NONE'):
-                    request = dict(symbol=symbol, start=start, end=end,
+                    request = dict(symbol=symbol, start=first, end=end,
                                    ktype='K_DAY', session='RTH', autype=adjustment,
                                    requested_at_utc=utc_now())
                     records, page, seen_pages, pages = [], None, set(), []
@@ -124,6 +125,7 @@ if __name__ == '__main__':
     parser.add_argument('--start', default='2026-07-02')
     parser.add_argument('--end', default='2026-11-06')
     parser.add_argument('--progress', type=Path)
+    parser.add_argument('--dia-start', help='Include DIA with its independently verified start date')
     args = parser.parse_args()
     def report(count, symbol):
         if args.progress:
@@ -132,7 +134,8 @@ if __name__ == '__main__':
                                             symbol=symbol), ensure_ascii=False), encoding='utf-8')
             os.replace(temp, args.progress)
     try:
-        capture(args.output, args.start, args.end, progress=report)
+        symbols = SYMBOLS + ('DIA',) if args.dia_start else SYMBOLS
+        capture(args.output, args.start, args.end, symbols=symbols, progress=report, dia_start=args.dia_start)
     except CaptureUnavailable as exc:
         (args.output / 'failure.json').write_text(json.dumps({'reason': str(exc)}, ensure_ascii=False),
                                                    encoding='utf-8')

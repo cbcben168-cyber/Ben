@@ -37,21 +37,22 @@ def render_futu_update(baseline, clear, root=None):
     target = latest_completed(datetime.now(timezone.utc))
     running, status = task_status(versions)
     progress = read_json(versions.root / 'capture_progress.json')
+    count = len(versions.tickers)
     st.write('当前数据截至：' + current['last'])
-    st.write(f"覆盖证券：{current['symbols']}/23")
+    st.write(f"覆盖证券：{current['symbols']}/{count}")
     st.write('数据来源：Futu前复权日K')
     st.write('当前版本：' + current['version'])
     st.write('最新完整交易日：' + target)
     if running:
         verifying = '校验' in status.get('phase', '')
         detail = status if verifying else progress or status
-        completed = min(23, int(detail.get('completed', 0)))
+        completed = min(count, int(detail.get('completed', 0)))
         st.info('更新中 · ' + detail.get('phase', '正在检查'))
-        st.progress(completed / 23, text=f'已完成 {completed}/23 只证券')
+        st.progress(completed / count, text=f'已完成 {completed}/{count} 只证券')
     elif status.get('status') == 'FAILED':
         st.error('更新失败：' + status.get('reason', '请稍后重试。'))
     elif status.get('status') == 'SUCCESS':
-        st.success(f"更新成功 · 新增交易日 {status['added_days']} · 验证通过 23/23")
+        st.success(f"更新成功 · 新增交易日 {status['added_days']} · 验证通过 {status['completed']}/{count}")
     elif status.get('status') == 'NO_NEW_SESSION' and current['last'] >= target:
         st.info('已到最新完整交易日，本次未下载。')
     elif current['last'] >= target:

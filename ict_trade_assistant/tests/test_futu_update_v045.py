@@ -2,6 +2,7 @@ import copy
 from datetime import datetime, timezone
 import hashlib
 import json
+from pathlib import Path
 import sqlite3
 import subprocess
 import sys
@@ -13,7 +14,7 @@ import pytest
 from desk.clock import CAL, ET
 from desk.futu_daily import FutuDailyArchive
 from desk.futu_daily import CONTRACT
-from desk.futu_update import (FutuVersions, TICKERS, archive_identity, payload_identity,
+from desk.futu_update import (FutuVersions, TICKERS, TICKERS_WITH_DIA, archive_identity, payload_identity,
                               publish_capture, run_update, start_update)
 from desk.experiment import completed_snapshot, replay_cutoff
 from desk.market_state import market_state
@@ -21,8 +22,8 @@ from desk.ema_layers import ema_points
 from scripts.capture_futu_daily import capture as capture_futu, CaptureUnavailable, check_quota
 
 
-def make_payload(ticker, end='2026-02-05', dividend=False):
-    dates = [str(t.date()) for t in CAL.sessions_in_range('2026-01-05', end)]
+def make_payload(ticker, end='2026-02-05', dividend=False, *, start='2026-01-05'):
+    dates = [str(t.date()) for t in CAL.sessions_in_range(start, end)]
     stamp = datetime.now(timezone.utc).isoformat()
     rows = [dict(code='US.' + ticker, time_key=day + ' 00:00:00', open=100+i,
                  high=102+i, low=99+i, close=101+i, volume=1000+i)
@@ -54,10 +55,10 @@ def make_payload(ticker, end='2026-02-05', dividend=False):
                            records=actions))
 
 
-def capture(directory, payloads):
+def capture(directory, payloads, symbols=TICKERS):
     directory.mkdir()
     files = {}
-    for ticker, payload in zip(TICKERS, payloads):
+    for ticker, payload in zip(symbols, payloads):
         encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
         name = ticker + '.json'
         (directory/name).write_bytes(encoded)
@@ -251,3 +252,31 @@ def test_capture_failure_receipt_preserves_archive_and_reports_specific_reason(s
     result = run_update(versions, 'unused', now='2026-02-06T22:00:00Z', token='workbench', skip_current=True)
     assert result['status'] == 'FAILED' and result['reason'] == reason
     assert not versions.pointer.exists() and versions.baseline.read_bytes() == before
+
+
+def test_dia_archive_requires_dia_on_later_updates(tmp_path, monkeypatch):
+    baseline = FutuDailyArchive.create(tmp_path/'with-dia.sqlite3')
+    first, dia_first = '2026-01-05', '2026-01-20'
+    for ticker in TICKERS_WITH_DIA:
+        baseline.import_payload(make_payload(ticker, '2026-04-09', start=dia_first if ticker == 'DIA' else first))
+    before = baseline.path.read_bytes()
+    versions = FutuVersions(baseline.path, tmp_path/'versions')
+    summary = versions.summary(validate=True)
+    assert (summary['symbols'], summary['first'], summary['dia_first']) == (24, first, dia_first)
+    now = '2026-04-10T22:00:00Z'
+    packets = [make_payload(ticker, '2026-04-10', start=dia_first if ticker == 'DIA' else first)
+               for ticker in TICKERS_WITH_DIA]
+    incomplete = capture(tmp_path/'incomplete', packets[:-1])
+    result = run_update(versions, 'unused', now=now, capture_dir=incomplete)
+    assert result['status'] == 'FAILED' and not versions.pointer.exists()
+
+    def download(command, **kwargs):
+        assert command[command.index('--dia-start') + 1] == dia_first
+        stage = Path(command[command.index('--output') + 1])
+        capture(stage, packets, TICKERS_WITH_DIA)
+
+    monkeypatch.setattr('desk.futu_update.subprocess.run', download)
+    result = run_update(versions, 'capture', now=now, skip_current=True)
+    assert result['status'] == 'SUCCESS' and result['completed'] == 24
+    assert FutuDailyArchive(versions.current()[0]).read('US.DIA')[0]['last'] == '2026-04-10'
+    assert baseline.path.read_bytes() == before
